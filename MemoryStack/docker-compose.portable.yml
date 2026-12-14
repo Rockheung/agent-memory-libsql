@@ -1,0 +1,102 @@
+# 포터블 기억저장소 — sqld + core 둘뿐.
+#
+# docker-compose.yml(운영)과의 차이:
+#   - host 네트워크를 안 쓴다. 전부 bridge — macOS/Windows 에서도 그대로 뜬다.
+#   - S3 를 안 쓴다. TDAI_STORAGE_S3_ENDPOINT 가 비면 core 가
+#     LocalStorageBackend 로 떨어진다 (gateway/server.ts:626-645).
+#     그래서 L2/L3 마크다운·JSONL·checkpoint 가 core-data 볼륨에 남는다.
+#   - edge / proxy 가 없다. 클라이언트가 /v3/* 를 직접 부른다.
+#
+# 외부에서 받아야 하는 것은 둘뿐이다: LLM 엔드포인트(L1~L3 추출)와
+# 임베딩 엔드포인트(회상). 한국어는 FTS5 가 음절로 쪼개져 벡터 없이는
+# 회상이 사실상 안 된다 (docs/06-M0-RESULT.md F6) — 임베딩은 선택이 아니다.
+#
+#   docker compose -f docker-compose.portable.yml --env-file .env.portable up -d
+
+name: memory-portable
+
+services:
+  # 자체 호스팅 libSQL. bridge 안에서만 보인다 — 포트를 밖으로 내지 않는다.
+  sqld:
+    image: ghcr.io/tursodatabase/libsql-server:latest
+    container_name: mp-sqld
+    restart: unless-stopped
+    environment:
+      SQLD_NODE: primary
+      # 운영 compose 는 127.0.0.1 에 묶는다(host 네트워크라 그걸로 충분하다).
+      # bridge 에서는 그러면 core 가 못 붙는다. 컨테이너 네트워크에만 노출된다.
+      SQLD_HTTP_LISTEN_ADDR: 0.0.0.0:8081
+    volumes:
+      - sqld-data:/var/lib/sqld
+    networks: [mp]
+    healthcheck:
+      # 이미지에 curl/wget 이 없다. bash 의 /dev/tcp 로 HTTP 를 직접 친다.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200'"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 6
+
+  # core 설정 yaml 렌더링. 템플릿이 ${PROXY_UPSTREAM_*} 이름을 쓰므로
+  # 여기서 LLM_* 를 그 이름으로 넘긴다 (포터블에는 proxy 가 없다).
+  core-config:
+    image: nginx:1.27-alpine
+    container_name: mp-core-config
+    environment:
+      PROXY_UPSTREAM_URL: ${LLM_BASE_URL:?LLM_BASE_URL 을 .env.portable 에 설정하세요}
+      PROXY_UPSTREAM_API_KEY: ${LLM_API_KEY:?LLM_API_KEY 를 .env.portable 에 설정하세요}
+      EMBED_BASE_URL: ${EMBED_BASE_URL:?EMBED_BASE_URL 을 .env.portable 에 설정하세요}
+    volumes:
+      - ./core:/src:ro
+      - core-conf:/out
+    command:
+      - sh
+      - -c
+      - >-
+        envsubst '$$PROXY_UPSTREAM_URL $$PROXY_UPSTREAM_API_KEY $$EMBED_BASE_URL'
+        < /src/tdai-gateway.yaml.template > /out/tdai-gateway.yaml
+        && test -s /out/tdai-gateway.yaml
+        && echo "rendered $$(wc -c < /out/tdai-gateway.yaml) bytes"
+    networks: [mp]
+
+  core:
+    image: ghcr.io/rockheung/memory-core-libsql:${IMAGE_TAG:-latest}
+    container_name: mp-core
+    restart: unless-stopped
+    depends_on:
+      core-config: {condition: service_completed_successfully}
+      sqld: {condition: service_healthy}
+    networks: [mp]
+    ports:
+      # 기본은 루프백만. LAN 에 열려면 .env.portable 의 CORE_BIND 를 0.0.0.0 으로.
+      - "${CORE_BIND:-127.0.0.1}:${CORE_PORT:-8420}:8420"
+    environment:
+      TDAI_GATEWAY_PORT: "8420"
+      TDAI_GATEWAY_HOST: "0.0.0.0"
+      # 비우면 데이터 평면이 "비어있지 않은 아무 Bearer" 나 통과시킨다 (docs/06 F3).
+      TDAI_GATEWAY_API_KEY: "${GATEWAY_API_KEY:?GATEWAY_API_KEY 를 .env.portable 에 설정하세요}"
+      TDAI_DATA_DIR: /data/tdai-memory
+      # 메타 + L0/L1 + 벡터 + Skill → 옆 컨테이너의 sqld. 인증 없음(bridge 내부 전용).
+      TDAI_METADATA_LIBSQL_URL: "http://sqld:8081"
+      TDAI_STORE_LIBSQL_URL: "http://sqld:8081"
+      # TDAI_STORAGE_S3_* 를 의도적으로 비운다 → LocalStorageBackend 폴백.
+    volumes:
+      - core-conf:/data/config:ro
+      # 무상태가 아니다. S3 를 안 쓰므로 L2/L3 가 여기 남는다.
+      - core-data:/data/tdai-memory
+    healthcheck:
+      # 인증 예외는 /health 뿐이다 (docs/12 §4).
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:8420/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+networks:
+  mp:
+    driver: bridge
+
+volumes:
+  sqld-data:    # 메타 · L0/L1 · 벡터 · Skill
+  core-data:    # L2/L3 마크다운 · JSONL · checkpoint
+  core-conf:    # 렌더링된 core 설정

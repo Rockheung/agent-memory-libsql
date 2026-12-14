@@ -55,7 +55,6 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends curl tini ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-# 번들에서 external 로 뺀 것 중 런타임에 실제로 필요한 유일한 패키지.
 # 번들에서 external 로 뺀 것 중 런타임에 실제로 필요한 패키지들.
 RUN npm install --no-audit --no-fund --omit=dev \
       @node-rs/jieba@^2.0.1 \

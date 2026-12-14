@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-# 최초 1회: admin / team / agent 를 만들고 .env 에 ID 를 채운다.
+# 최초 1회: admin / team / agent 를 만들고 env 파일에 ID 를 채운다.
 #
 # core 만 먼저 띄운 상태에서 실행한다:
 #   docker compose up -d core
 #   ./bootstrap.sh
 #   docker compose up -d
 #
+# 포터블 구성(sqld + core)에서는 compose 파일과 env 파일을 넘긴다:
+#   export COMPOSE_FILE=docker-compose.portable.yml ENV_FILE=.env.portable
+#   docker compose --env-file "$ENV_FILE" up -d core && ./bootstrap.sh
+#
 # 멱등하지 않다 — init-admin 은 빈 DB 를 요구하므로 재실행하려면 Turso 를 비워야 한다.
 set -euo pipefail
 cd "$(dirname "$0")"
-[ -f .env ] || { echo "먼저 cp .env.example .env 후 값을 채우세요"; exit 1; }
-set -a; . ./.env; set +a
+ENV_FILE="${ENV_FILE:-.env}"
+[ -f "$ENV_FILE" ] || { echo "먼저 cp .env.example $ENV_FILE 후 값을 채우세요"; exit 1; }
+set -a; . "./$ENV_FILE"; set +a
 
 PORT="${EDGE_PORT:-8090}"
 # core 는 외부에 노출되지 않으므로 컨테이너 안에서 호출한다
@@ -44,16 +49,20 @@ TASK=$(api /v3/meta/task/create "$UKEY" "{\"team_id\":\"$TID\",\"creator_user_id
 TSKID=$(echo "$TASK" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("data",{}).get("task_id",""))')
 echo "   task_id=$TSKID"
 
-echo "5) .env 갱신"
-python3 - "$TID" "$AID" "$TSKID" <<'PY'
+echo "5) $ENV_FILE 갱신"
+python3 - "$TID" "$AID" "$TSKID" "$ENV_FILE" <<'PY'
 import re, sys
-tid, aid, tsk = sys.argv[1], sys.argv[2], sys.argv[3]
-s = open(".env", encoding="utf-8").read()
+tid, aid, tsk, envf = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+s = open(envf, encoding="utf-8").read()
 s = re.sub(r'^TEAM_ID=.*$',  f'TEAM_ID={tid}',  s, flags=re.M)
 s = re.sub(r'^AGENT_ID=.*$', f'AGENT_ID={aid}', s, flags=re.M)
 s = re.sub(r'^TASK_ID=.*$',  f'TASK_ID={tsk}',  s, flags=re.M)
-open(".env","w",encoding="utf-8").write(s)
+open(envf,"w",encoding="utf-8").write(s)
 PY
 echo
 echo "완료. 이제:  docker compose up -d"
-echo "클라이언트 base URL:  http://<host>:${PORT}/v1"
+if [ -n "${CORE_PORT:-}" ]; then
+  echo "core 직결:  http://127.0.0.1:${CORE_PORT}/v3/*  (Authorization: Bearer \$GATEWAY_API_KEY)"
+else
+  echo "클라이언트 base URL:  http://<host>:${PORT}/v1"
+fi
